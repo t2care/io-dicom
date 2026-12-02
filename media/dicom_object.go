@@ -355,6 +355,9 @@ func (obj *dicomObject) GetTags() []*DICOMTag {
 }
 
 func (obj *dicomObject) DelTag(index int) {
+	if index < 0 || index >= len(obj.Tags) {
+		return
+	}
 	obj.invalidateRootIndex()
 	if obj.tagIndex != nil {
 		deleted := obj.Tags[index]

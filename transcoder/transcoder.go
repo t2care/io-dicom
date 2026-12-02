@@ -10,7 +10,9 @@
 package transcoder
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"runtime"
 	"strconv"
@@ -53,14 +55,18 @@ func ChangeTransferSyntaxContext(ctx context.Context, obj media.DICOMObject, out
 	flag := false
 
 	var i int
-	var rows, cols, bitss, bitsa, planar, pixelrep uint16
+	var rows, cols, bitss, bitsa, planar, pixelrep, samplesPerPixel uint16
 	var PhotoInt string
 	sq := 0
 	frames := uint32(0)
 	RGB := false
-	icon := false
+	planarTagIdx := -1
+	photoTagIdx := -1
+	wasDeplanarized := false
+	wasDecompressed := false
 
-	if obj.GetTransferSyntax().UID == outTS.UID {
+	srcTS := obj.GetTransferSyntax()
+	if srcTS.UID == outTS.UID {
 		return nil
 	}
 
@@ -70,19 +76,24 @@ func ChangeTransferSyntaxContext(ctx context.Context, obj media.DICOMObject, out
 
 	for i = 0; i < obj.TagCount(); i++ {
 		tag := obj.GetTagAt(i)
-		if ((tag.VR == "SQ") && (tag.Length == 0xFFFFFFFF)) || ((tag.Group == 0xFFFE) && (tag.Element == 0xE000) && (tag.Length == 0xFFFFFFFF)) {
+		isUndefSeqStart := ((tag.VR == "SQ") && (tag.Length == 0xFFFFFFFF)) ||
+			((tag.Group == 0xFFFE) && (tag.Element == 0xE000) && (tag.Length == 0xFFFFFFFF)) ||
+			((tag.Group == 0x0088) && (tag.Element == 0x0200) && (tag.Length == 0xFFFFFFFF)) ||
+			((tag.Group == 0x6003) && (tag.Element == 0x1010) && (tag.Length == 0xFFFFFFFF))
+		if isUndefSeqStart {
 			sq++
 		}
 		if sq == 0 {
-			if (tag.Group == 0x0028) && (!icon) {
+			if tag.Group == 0x0028 {
 				switch tag.Element {
+				case 0x02:
+					samplesPerPixel = tag.GetUint16()
 				case 0x04:
 					PhotoInt = tag.GetString()
-					if !strings.Contains(PhotoInt, "MONO") {
-						RGB = true
-					}
+					photoTagIdx = i
 				case 0x06:
 					planar = tag.GetUint16()
+					planarTagIdx = i
 				case 0x08:
 					uframes, err := strconv.Atoi(tag.GetString())
 					if err != nil {
@@ -102,17 +113,11 @@ func ChangeTransferSyntaxContext(ctx context.Context, obj media.DICOMObject, out
 					pixelrep = tag.GetUint16()
 				}
 			}
-			if (tag.Group == 0x0088) && (tag.Element == 0x0200) && (tag.Length == 0xFFFFFFFF) {
-				icon = true
-			}
-			if (tag.Group == 0x6003) && (tag.Element == 0x1010) && (tag.Length == 0xFFFFFFFF) {
-				icon = true
-			}
-			if (tag.Group == 0x7FE0) && (tag.Element == 0x0010) && (!icon) {
+			if (tag.Group == 0x7FE0) && (tag.Element == 0x0010) {
 				// Lossless JPEG Baseline -> JPEG XL JPEG-Recompression transcodes
 				// the original encapsulated JPEG bytes directly (no pixel decode),
 				// so the result reconstructs each source JPEG byte-for-byte.
-				if obj.GetTransferSyntax().UID == transfersyntax.JPEGBaseline8Bit.UID &&
+				if srcTS.UID == transfersyntax.JPEGBaseline8Bit.UID &&
 					outTS.UID == transfersyntax.JPEGXLJPEGRecompression.UID &&
 					tag.Length == 0xFFFFFFFF {
 					if frames == 0 {
@@ -124,6 +129,17 @@ func ChangeTransferSyntaxContext(ctx context.Context, obj media.DICOMObject, out
 					flag = true
 					continue
 				}
+				// Determine 3-channel color from SamplesPerPixel (0028,0002) when
+				// present. PALETTE COLOR does not contain "MONO" in
+				// PhotometricInterpretation but has SamplesPerPixel == 1.
+				if samplesPerPixel > 0 {
+					RGB = samplesPerPixel == 3
+				} else if PhotoInt != "" {
+					RGB = !strings.Contains(PhotoInt, "MONO") && !strings.Contains(PhotoInt, "PALETTE")
+				} else {
+					RGB = false
+				}
+
 				sizePx := uint64(cols) * uint64(rows) * uint64(bitsa) / 8
 				if RGB {
 					sizePx = 3 * sizePx
@@ -139,16 +155,21 @@ func ChangeTransferSyntaxContext(ctx context.Context, obj media.DICOMObject, out
 				}
 				size = uint32(sizePx)
 				var img []byte
+				encapDelCount := 0
 				switch {
 				case tag.Length == 0xFFFFFFFF:
 					img = make([]byte, size)
-					if err := uncompress(ctx, obj, i, img, size, frames, bitsa, PhotoInt); err != nil {
+					var err error
+					encapDelCount, err = uncompress(ctx, obj, i, img, size, frames, bitsa, PhotoInt)
+					if err != nil {
 						return fmt.Errorf("DICOMObject::ConvertTransferSyntax, decompress failed: %w", err)
 					}
+					wasDecompressed = true
 				case RGB && planar == 1: // change from planar=1 to planar=0
 					img = make([]byte, size)
-					deplanarizeRGBFrames(img, tag.Data, size/frames, frames)
+					deplanarizeRGBFrames(img, tag.Data, size/frames, frames, bitsa/8)
 					planar = 0
+					wasDeplanarized = true
 				case len(tag.Data) >= int(size):
 					// Already uncompressed and interleaved. compress only reads img,
 					// and the encapsulation helpers reassign tag.Data rather than
@@ -162,17 +183,52 @@ func ChangeTransferSyntaxContext(ctx context.Context, obj media.DICOMObject, out
 					img = make([]byte, size)
 					copy(img, tag.Data)
 				}
-				if err := compress(ctx, obj, &i, img, RGB, cols, rows, bitss, bitsa, pixelrep, planar, frames, outTS.UID); err != nil {
+				if err := compress(ctx, obj, &i, encapDelCount, img, RGB, cols, rows, bitss, bitsa, pixelrep, planar, frames, outTS.UID); err != nil {
 					return err
 				}
 				flag = true
 			}
 		}
 		if ((tag.Group == 0xFFFE) && (tag.Element == 0xE00D)) || ((tag.Group == 0xFFFE) && (tag.Element == 0xE0DD)) {
-			sq--
+			if sq > 0 {
+				sq--
+			}
 		}
 	}
+
+	srcExplicit, srcBig := tsTagEncoding(srcTS.UID)
+	dstExplicit, dstBig := tsTagEncoding(outTS.UID)
+
 	if flag {
+		// Update PlanarConfiguration (0028,0006) to 0 (interleaved) if pixel data
+		// was converted from planar to interleaved.
+		if wasDeplanarized && planarTagIdx >= 0 {
+			if pt := obj.GetTagAt(planarTagIdx); pt != nil && pt.Group == 0x0028 && pt.Element == 0x0006 {
+				var zero [2]byte
+				pt.Data = zero[:]
+				pt.Length = 2
+				obj.SetTag(planarTagIdx, pt)
+			}
+		}
+		// Decoding JPEG Baseline (YBR_FULL_422/YBR_FULL) or JPEG 2000
+		// (YBR_ICT/YBR_RCT) yields RGB pixel data; update PhotometricInterpretation
+		// so downstream decoders/viewers do not apply a second color transform.
+		if wasDecompressed && photoTagIdx >= 0 && shouldNormalizePhotoToRGB(srcTS.UID, PhotoInt, outTS.UID) {
+			if pt := obj.GetTagAt(photoTagIdx); pt != nil && pt.Group == 0x0028 && pt.Element == 0x0004 {
+				pt.Data = []byte("RGB ")
+				pt.Length = 4
+				obj.SetTag(photoTagIdx, pt)
+			}
+		}
+		// Recursively transcode any embedded IconImageSequence (0088,0200) items
+		// whose encapsulated/uncompressed pixel data would otherwise disagree with outTS.
+		transcodeIconSequences(ctx, obj, srcTS, outTS)
+
+		if srcExplicit != dstExplicit {
+			convertSequenceEncoding(obj, srcExplicit, dstExplicit, outTS)
+		}
+		obj.SetExplicitVR(dstExplicit)
+		obj.SetBigEndian(dstBig)
 		obj.SetTransferSyntax(outTS)
 		return nil
 	}
@@ -181,13 +237,11 @@ func ChangeTransferSyntaxContext(ctx context.Context, obj media.DICOMObject, out
 	// is the only thing that differs between transfer syntaxes. When both the
 	// source and target TS use the same tag encoding, we can just update the TS
 	// header without re-encoding any bytes — the resulting PDV will be identical.
-	srcExplicit, srcBig := tsTagEncoding(obj.GetTransferSyntax().UID)
-	dstExplicit, dstBig := tsTagEncoding(outTS.UID)
 	if srcExplicit == dstExplicit && srcBig == dstBig {
 		obj.SetTransferSyntax(outTS)
 		return nil
 	}
-	return fmt.Errorf("pixel data (7FE0,0010) not found: cannot convert from %s to %s", obj.GetTransferSyntax().UID, outTS.UID)
+	return fmt.Errorf("pixel data (7FE0,0010) not found: cannot convert from %s to %s", srcTS.UID, outTS.UID)
 }
 
 // tsTagEncoding returns the tag-level wire encoding properties for the given
@@ -411,7 +465,18 @@ func encodeJXLFrame(ctx context.Context, img []byte, j uint32, cols uint16, rows
 	return data, nil
 }
 
-func compress(ctx context.Context, obj media.DICOMObject, i *int, img []byte, RGB bool, cols uint16, rows uint16, bitss uint16, bitsa uint16, pixelrep uint16, planar uint16, frames uint32, outTS string) error {
+func deleteEncapTags(obj media.DICOMObject, index int, count int) {
+	for k := 0; k < count; k++ {
+		obj.DelTag(index + 1)
+	}
+}
+
+func replaceEncapsulatedFrames(obj media.DICOMObject, index int, encapDelCount int, frames [][]byte) int {
+	deleteEncapTags(obj, index, encapDelCount)
+	return appendEncapsulatedFrames(obj, index, frames)
+}
+
+func compress(ctx context.Context, obj media.DICOMObject, i *int, encapDelCount int, img []byte, RGB bool, cols uint16, rows uint16, bitss uint16, bitsa uint16, pixelrep uint16, planar uint16, frames uint32, outTS string) error {
 	var offset, size, j uint32
 	var JPEGData []byte
 	var JPEGBytes int
@@ -429,68 +494,55 @@ func compress(ctx context.Context, obj media.DICOMObject, i *int, img []byte, RG
 
 	switch outTS {
 	case transfersyntax.DeflatedImageFrameCompression.UID:
-		index = beginEncapsulatedPixelData(obj, index)
-
+		encoded := make([][]byte, 0, frames)
 		for j = 0; j < frames; j++ {
 			offset = j * frameSize
 			deflated, err := deflate.DeflateFrame(img[offset : offset+frameSize])
 			if err != nil {
 				return err
 			}
-			index = appendEncapsulatedFrame(obj, index, deflated)
+			encoded = append(encoded, deflated)
 		}
-		index = endEncapsulatedPixelData(obj, index)
-		*i = index
+		*i = replaceEncapsulatedFrames(obj, index, encapDelCount, encoded)
 	case transfersyntax.EncapsulatedUncompressedExplicitVRLittleEndian.UID:
-		index = beginEncapsulatedPixelData(obj, index)
-
+		encoded := make([][]byte, 0, frames)
 		for j = 0; j < frames; j++ {
 			offset = j * frameSize
 			frameData := make([]byte, frameSize)
 			copy(frameData, img[offset:offset+frameSize])
-			index = appendEncapsulatedFrame(obj, index, frameData)
+			encoded = append(encoded, frameData)
 		}
-		index = endEncapsulatedPixelData(obj, index)
-		*i = index
+		*i = replaceEncapsulatedFrames(obj, index, encapDelCount, encoded)
 	case transfersyntax.RLELossless.UID:
-		index = beginEncapsulatedPixelData(obj, index)
-
 		samplesPerPixel := uint16(1)
 		if RGB {
 			samplesPerPixel = 3
 		}
-
+		encoded := make([][]byte, 0, frames)
 		for j = 0; j < frames; j++ {
 			offset = j * frameSize
 			rleData, err := rle.RLEencode(img[offset:offset+frameSize], rows, cols, bitsa, samplesPerPixel)
 			if err != nil {
 				return err
 			}
-			index = appendEncapsulatedFrame(obj, index, rleData)
+			encoded = append(encoded, rleData)
 		}
-		index = endEncapsulatedPixelData(obj, index)
-		*i = index
+		*i = replaceEncapsulatedFrames(obj, index, encapDelCount, encoded)
 	case transfersyntax.JPEGLosslessSV1.UID:
 		fallthrough
 	case transfersyntax.JPEGLossless.UID:
-		index = beginEncapsulatedPixelData(obj, index)
+		encoded := make([][]byte, 0, frames)
 		for j = 0; j < frames; j++ {
-			// frameBounds gives this frame's [start,end). The previous code
-			// built a byte offset and then handed the 16-bit encoder
-			// img[offset/2:] — a sample index, and open-ended besides.
-			// encodeLosslessJPEG checks width*height*samples*bps == len(raw)
-			// exactly, so every multi-frame 16-bit object was rejected outright.
 			samples, start, end := frameBounds(j, cols, rows, bitsa, RGB)
 			if err := jpeg.EIJG16encodeContext(ctx, img[start:end], cols, rows, samples, &JPEGData, &JPEGBytes, int(bitsa)); err != nil {
 				return err
 			}
-			index = appendEncapsulatedFrame(obj, index, JPEGData)
+			encoded = append(encoded, JPEGData)
 			JPEGData = nil
 		}
-		index = endEncapsulatedPixelData(obj, index)
-		*i = index
+		*i = replaceEncapsulatedFrames(obj, index, encapDelCount, encoded)
 	case transfersyntax.JPEGBaseline8Bit.UID:
-		index = beginEncapsulatedPixelData(obj, index)
+		encoded := make([][]byte, 0, frames)
 		for j = 0; j < frames; j++ {
 			samples, start, end := frameBounds(j, cols, rows, bitsa, RGB)
 			if bitsa == 8 {
@@ -502,31 +554,24 @@ func compress(ctx context.Context, obj media.DICOMObject, i *int, img []byte, RG
 					return err
 				}
 			}
-			index = appendEncapsulatedFrame(obj, index, JPEGData)
+			encoded = append(encoded, JPEGData)
 			JPEGData = nil
 		}
-		index = endEncapsulatedPixelData(obj, index)
-		*i = index
+		*i = replaceEncapsulatedFrames(obj, index, encapDelCount, encoded)
 	case transfersyntax.JPEGExtended12Bit.UID:
-		index = beginEncapsulatedPixelData(obj, index)
+		encoded := make([][]byte, 0, frames)
 		for j = 0; j < frames; j++ {
 			samples, start, end := frameBounds(j, cols, rows, bitsa, RGB)
 			if err := jpeg.EIJG12encodeContext(ctx, img[start:end], cols, rows, samples, &JPEGData, &JPEGBytes, 0); err != nil {
 				return err
 			}
-			index = appendEncapsulatedFrame(obj, index, JPEGData)
+			encoded = append(encoded, JPEGData)
 			JPEGData = nil
 		}
-		index = endEncapsulatedPixelData(obj, index)
-		*i = index
+		*i = replaceEncapsulatedFrames(obj, index, encapDelCount, encoded)
 	case transfersyntax.JPEGLSLossless.UID:
 		fallthrough
 	case transfersyntax.JPEGLSNearLossless.UID:
-		// Encode every frame before mutating the object, and bound each frame to
-		// its own [start,end). Passing img[start:] handed the encoder a slice
-		// running to the end of the whole multi-frame buffer, which its
-		// exact-size check rejected — so JPEG-LS encoding failed for every
-		// object with more than one frame.
 		jlsFrames := make([][]byte, 0, frames)
 		nearLossless := outTS == transfersyntax.JPEGLSNearLossless.UID
 		for j = 0; j < frames; j++ {
@@ -538,8 +583,7 @@ func compress(ctx context.Context, obj media.DICOMObject, i *int, img []byte, RG
 			jlsFrames = append(jlsFrames, JPEGData)
 			JPEGData = nil
 		}
-		index = appendEncapsulatedFrames(obj, index, jlsFrames)
-		*i = index
+		*i = replaceEncapsulatedFrames(obj, index, encapDelCount, jlsFrames)
 	case transfersyntax.JPEG2000Lossless.UID:
 		fallthrough
 	case transfersyntax.JPEG2000MCLossless.UID:
@@ -549,37 +593,29 @@ func compress(ctx context.Context, obj media.DICOMObject, i *int, img []byte, RG
 		if err != nil {
 			return err
 		}
-		index = appendEncapsulatedFrames(obj, index, frameData)
-		*i = index
+		*i = replaceEncapsulatedFrames(obj, index, encapDelCount, frameData)
 	case transfersyntax.JPEG2000.UID:
 		fallthrough
 	case transfersyntax.JPEG2000MC.UID:
-		// The .91 syntaxes accept a lossy or reversible codestream. ratio 10 lets a
-		// native backend produce a lossy codestream; the pure-Go encoder ignores
-		// the ratio and emits a reversible 5/3 codestream, which is also conformant.
 		frameData, err := encodeFramesConcurrent(ctx, frames, func(fctx context.Context, j uint32) ([]byte, error) {
 			return encodeJ2KFrame(fctx, img, j, cols, rows, bitsa, RGB, 10)
 		})
 		if err != nil {
 			return err
 		}
-		index = appendEncapsulatedFrames(obj, index, frameData)
-		*i = index
+		*i = replaceEncapsulatedFrames(obj, index, encapDelCount, frameData)
 	case transfersyntax.HTJ2KLossless.UID:
 		fallthrough
 	case transfersyntax.HTJ2KLosslessRPCL.UID:
 		fallthrough
 	case transfersyntax.HTJ2K.UID:
-		// HTJ2K syntaxes require HT code-blocks; use the dedicated HTJ2K encoder
-		// (reversible 5/3) rather than the plain JPEG 2000 codestream.
 		frameData, err := encodeFramesConcurrent(ctx, frames, func(fctx context.Context, j uint32) ([]byte, error) {
 			return encodeHTJ2KFrame(fctx, img, j, cols, rows, bitsa, RGB)
 		})
 		if err != nil {
 			return err
 		}
-		index = appendEncapsulatedFrames(obj, index, frameData)
-		*i = index
+		*i = replaceEncapsulatedFrames(obj, index, encapDelCount, frameData)
 	case transfersyntax.JPEGXLLossless.UID:
 		fallthrough
 	case transfersyntax.JPEGXLJPEGRecompression.UID:
@@ -592,23 +628,12 @@ func compress(ctx context.Context, obj media.DICOMObject, i *int, img []byte, RG
 		if err != nil {
 			return err
 		}
-		index = appendEncapsulatedFrames(obj, index, frameData)
-		*i = index
+		*i = replaceEncapsulatedFrames(obj, index, encapDelCount, frameData)
 	case transfersyntax.JPIPHTJ2KReferenced.UID:
 		fallthrough
 	case transfersyntax.JPIPHTJ2KReferencedDeflate.UID:
-		// Encode every frame before mutating the object. The encapsulation
-		// helpers rewrite the pixel-data tag in place, so returning an error
-		// partway through the loop used to leave the object converted to
-		// encapsulated form with no sequence delimiter — neither the original
-		// nor a valid result.
 		jpipFrames := make([][]byte, 0, frames)
 		for j = 0; j < frames; j++ {
-			// frameBounds gives a proper [start,end) for this frame. Passing
-			// img[start:] instead handed the encoder a slice running to the end
-			// of the whole multi-frame buffer; the exact-size check in
-			// jpip.purego_backend then rejected it, so JPIP encoding failed for
-			// every object with more than one frame.
 			samples, start, end := frameBounds(j, cols, rows, bitsa, RGB)
 			if err := jpip.JPIPencodeContext(ctx, img[start:end], cols, rows, samples, bitsa,
 				&JPEGData, &JPEGBytes, outTS); err != nil {
@@ -617,9 +642,7 @@ func compress(ctx context.Context, obj media.DICOMObject, i *int, img []byte, RG
 			jpipFrames = append(jpipFrames, JPEGData)
 			JPEGData = nil
 		}
-		// appendEncapsulatedFrames wraps the begin/end delimiters itself.
-		index = appendEncapsulatedFrames(obj, index, jpipFrames)
-		*i = index
+		*i = replaceEncapsulatedFrames(obj, index, encapDelCount, jpipFrames)
 	case transfersyntax.MPEG2MPML.UID:
 		fallthrough
 	case transfersyntax.MPEG2MPMLF.UID:
@@ -651,40 +674,34 @@ func compress(ctx context.Context, obj media.DICOMObject, i *int, img []byte, RG
 	case transfersyntax.HEVCMP51.UID:
 		fallthrough
 	case transfersyntax.HEVCM10P51.UID:
-		index = beginEncapsulatedPixelData(obj, index)
+		encoded := make([][]byte, 0, frames)
 		for j = 0; j < frames; j++ {
-			// frameBounds gives this frame's [start,end). The previous code
-			// sliced img[offset:] open-ended to the end of the whole multi-frame
-			// buffer, so every frame but the last was handed too many bytes. The
-			// ffmpeg backend rejects that against an exact-size check; the
-			// passthrough backend silently copies the surplus frames in.
 			samples, start, end := frameBounds(j, cols, rows, bitsa, RGB)
 			if err := mpeg.MPEGencodeContext(ctx, img[start:end], cols, rows, samples, bitsa, &JPEGData, &JPEGBytes, outTS); err != nil {
 				return err
 			}
-			index = appendEncapsulatedFrame(obj, index, JPEGData)
+			encoded = append(encoded, JPEGData)
 			JPEGData = nil
 		}
-		index = endEncapsulatedPixelData(obj, index)
-		*i = index
+		*i = replaceEncapsulatedFrames(obj, index, encapDelCount, encoded)
 	case transfersyntax.SMPTEST211020UncompressedProgressiveActiveVideo.UID:
 		fallthrough
 	case transfersyntax.SMPTEST211020UncompressedInterlacedActiveVideo.UID:
 		fallthrough
 	case transfersyntax.SMPTEST211030PCMDigitalAudio.UID:
-		index = beginEncapsulatedPixelData(obj, index)
+		encoded := make([][]byte, 0, frames)
 		for j = 0; j < frames; j++ {
 			samples, start, end := frameBounds(j, cols, rows, bitsa, RGB)
 			if err := smpte2110.SMPTE2110encodeContext(ctx, img[start:end], cols, rows, samples, bitsa, &JPEGData, &JPEGBytes, outTS); err != nil {
 				return err
 			}
-			index = appendEncapsulatedFrame(obj, index, JPEGData)
+			encoded = append(encoded, JPEGData)
 			JPEGData = nil
 		}
-		index = endEncapsulatedPixelData(obj, index)
-		*i = index
+		*i = replaceEncapsulatedFrames(obj, index, encapDelCount, encoded)
 	default:
-		if bitss == 8 {
+		deleteEncapTags(obj, index, encapDelCount)
+		if bitsa <= 8 {
 			tag.VR = "OB"
 		} else {
 			tag.VR = "OW"
@@ -700,31 +717,206 @@ func compress(ctx context.Context, obj media.DICOMObject, i *int, img []byte, RG
 	return nil
 }
 
-func uncompress(ctx context.Context, obj media.DICOMObject, i int, img []byte, size uint32, frames uint32, bitsa uint16, PhotoInt string) error {
+// uncompress reads and decodes all encapsulated frames following pixel-data tag
+// index i without mutating obj. On success it returns the number of encapsulated
+// child tags (offset table + fragments + optional sequence delimiter) that the
+// caller should delete once replacement encoding succeeds.
+func uncompress(ctx context.Context, obj media.DICOMObject, i int, img []byte, size uint32, frames uint32, bitsa uint16, PhotoInt string) (int, error) {
 	single := size / frames
 	tsUID := obj.GetTransferSyntax().UID
 
-	// Collect the compressed payload for every frame first (cheap, and the tag
-	// references stay valid after deletion), then decode them concurrently into
-	// disjoint regions of img. Decoding is the expensive part and each frame is
-	// independent, so this is where the parallelism pays off; the object is only
-	// mutated here on the single goroutine.
-	obj.DelTag(i + 1) // Delete offset table.
-	frameData := make([][]byte, frames)
-	for j := uint32(0); j < frames; j++ {
-		tag := obj.GetTagAt(i + 1)
-		if tag == nil {
-			return fmt.Errorf("transcoder: missing frame %d for transfer syntax %s", j, tsUID)
-		}
-		frameData[j] = tag.Data
-		obj.DelTag(i + 1)
+	botTag := obj.GetTagAt(i + 1)
+	if botTag == nil || botTag.Group != 0xFFFE || botTag.Element != 0xE000 {
+		return 0, fmt.Errorf("transcoder: missing basic offset table for transfer syntax %s", tsUID)
 	}
-	obj.DelTag(i + 1) // Delete sequence delimiter.
+	delCount := 1 // Basic Offset Table item
 
-	return runFrameJobs(ctx, frames, func(fctx context.Context, j uint32) error {
+	var fragments [][]byte
+	pos := i + 2
+	for pos < obj.TagCount() {
+		t := obj.GetTagAt(pos)
+		if t == nil {
+			break
+		}
+		if t.Group == 0xFFFE && t.Element == 0xE0DD {
+			delCount++
+			break
+		}
+		if t.Group == 0xFFFE && t.Element == 0xE000 {
+			fragments = append(fragments, t.Data)
+			delCount++
+			pos++
+			continue
+		}
+		break
+	}
+
+	if len(fragments) < int(frames) {
+		return 0, fmt.Errorf("transcoder: missing frame %d for transfer syntax %s (got %d fragments)", len(fragments), tsUID, len(fragments))
+	}
+
+	frameData := make([][]byte, frames)
+	switch {
+	case len(fragments) == int(frames):
+		copy(frameData, fragments)
+	case frames == 1:
+		// DICOM PS3.5 §A.4 permits a single frame to span multiple fragments.
+		frameData[0] = bytes.Join(fragments, nil)
+	default:
+		// Multi-frame with more fragments than frames: use Basic Offset Table if present.
+		offsets := parseBOTOffsets(botTag.Data)
+		if len(offsets) == int(frames) {
+			fragOffsets := make([]uint32, len(fragments))
+			var cur uint32
+			for k, f := range fragments {
+				fragOffsets[k] = cur
+				cur += 8 + uint32(len(f))
+			}
+			for fIdx := 0; fIdx < int(frames); fIdx++ {
+				startOff := offsets[fIdx]
+				var endOff uint32 = cur
+				if fIdx+1 < int(frames) {
+					endOff = offsets[fIdx+1]
+				}
+				var parts [][]byte
+				for k, fo := range fragOffsets {
+					if fo >= startOff && fo < endOff {
+						parts = append(parts, fragments[k])
+					}
+				}
+				if len(parts) == 0 {
+					return 0, fmt.Errorf("transcoder: BOT mapped 0 fragments for frame %d (%s)", fIdx, tsUID)
+				}
+				if len(parts) == 1 {
+					frameData[fIdx] = parts[0]
+				} else {
+					frameData[fIdx] = bytes.Join(parts, nil)
+				}
+			}
+		} else {
+			return 0, fmt.Errorf("transcoder: %d fragments for %d frames without matching BOT (%s)", len(fragments), frames, tsUID)
+		}
+	}
+
+	if err := runFrameJobs(ctx, frames, func(fctx context.Context, j uint32) error {
 		offset := j * single
 		return codecs.DecompressFrame(fctx, tsUID, frameData[j], bitsa, PhotoInt, img[offset:offset+single])
-	})
+	}); err != nil {
+		return 0, err
+	}
+	return delCount, nil
+}
+
+func parseBOTOffsets(data []byte) []uint32 {
+	if len(data) == 0 || len(data)%4 != 0 {
+		return nil
+	}
+	out := make([]uint32, len(data)/4)
+	for i := range out {
+		out[i] = binary.LittleEndian.Uint32(data[i*4 : i*4+4])
+	}
+	return out
+}
+
+func shouldNormalizePhotoToRGB(srcTSUID, photoInt, dstTSUID string) bool {
+	p := strings.TrimSpace(photoInt)
+	switch srcTSUID {
+	case transfersyntax.JPEGBaseline8Bit.UID, transfersyntax.JPEGExtended12Bit.UID:
+		return p == "YBR_FULL_422" || p == "YBR_FULL"
+	case transfersyntax.JPEG2000Lossless.UID, transfersyntax.JPEG2000.UID,
+		transfersyntax.JPEG2000MCLossless.UID, transfersyntax.JPEG2000MC.UID,
+		transfersyntax.HTJ2KLossless.UID, transfersyntax.HTJ2KLosslessRPCL.UID, transfersyntax.HTJ2K.UID:
+		return p == "YBR_ICT" || p == "YBR_RCT"
+	}
+	return false
+}
+
+// transcodeIconSequences recursively transcodes explicit-length IconImageSequence
+// (0088,0200) items whose pixel data needs to match outTS (for instance, when
+// decompressing a DCMTK-compressed image whose embedded icon is also compressed).
+func transcodeIconSequences(ctx context.Context, obj media.DICOMObject, srcTS, outTS *transfersyntax.TransferSyntax) {
+	srcExplicit, srcBig := tsTagEncoding(srcTS.UID)
+	dstExplicit, dstBig := tsTagEncoding(outTS.UID)
+	for idx := 0; idx < obj.TagCount(); idx++ {
+		t := obj.GetTagAt(idx)
+		if t == nil || t.Group != 0x0088 || t.Element != 0x0200 || t.Length == 0xFFFFFFFF || len(t.Data) == 0 {
+			continue
+		}
+		seq := t.ReadSeq(srcExplicit)
+		changed := false
+		for j := 0; j < seq.TagCount(); j++ {
+			item := seq.GetTagAt(j)
+			if item == nil || item.Group != 0xFFFE || item.Element != 0xE000 || item.Length == 0xFFFFFFFF || len(item.Data) == 0 {
+				continue
+			}
+			itemObj := item.ReadSeq(srcExplicit)
+			itemObj.SetTransferSyntax(srcTS)
+			itemObj.SetExplicitVR(srcExplicit)
+			itemObj.SetBigEndian(srcBig)
+			if err := ChangeTransferSyntaxContext(ctx, itemObj, outTS); err == nil {
+				item.WriteSeq(0xFFFE, 0xE000, itemObj)
+				seq.SetTag(j, item)
+				changed = true
+			}
+		}
+		if changed {
+			seq.SetTransferSyntax(outTS)
+			seq.SetExplicitVR(dstExplicit)
+			seq.SetBigEndian(dstBig)
+			t.WriteSeq(t.Group, t.Element, seq)
+			obj.SetTag(idx, t)
+		}
+	}
+}
+
+// convertSequenceEncoding recursively re-encodes explicit-length SQ tags and
+// explicit-length sequence items when switching between Implicit VR and Explicit VR.
+func convertSequenceEncoding(obj media.DICOMObject, srcExplicit, dstExplicit bool, dstTS *transfersyntax.TransferSyntax) {
+	inPixelData := false
+	inSeq := 0
+	for idx := 0; idx < obj.TagCount(); idx++ {
+		t := obj.GetTagAt(idx)
+		if t == nil {
+			continue
+		}
+		if t.Group == 0x7FE0 && t.Element == 0x0010 && t.Length == 0xFFFFFFFF {
+			inPixelData = true
+			continue
+		}
+		if inPixelData {
+			if t.Group == 0xFFFE && t.Element == 0xE0DD {
+				inPixelData = false
+			}
+			continue
+		}
+		if t.VR == "SQ" && t.Length == 0xFFFFFFFF {
+			inSeq++
+			continue
+		}
+		if t.Group == 0xFFFE && t.Element == 0xE0DD {
+			if inSeq > 0 {
+				inSeq--
+			}
+			continue
+		}
+		if t.VR == "SQ" && t.Length != 0xFFFFFFFF && len(t.Data) > 0 {
+			seq := t.ReadSeq(srcExplicit)
+			convertSequenceEncoding(seq, srcExplicit, dstExplicit, dstTS)
+			seq.SetExplicitVR(dstExplicit)
+			seq.SetTransferSyntax(dstTS)
+			t.WriteSeq(t.Group, t.Element, seq)
+			obj.SetTag(idx, t)
+			continue
+		}
+		if t.Group == 0xFFFE && t.Element == 0xE000 && t.Length != 0xFFFFFFFF && len(t.Data) > 0 {
+			itemObj := t.ReadSeq(srcExplicit)
+			convertSequenceEncoding(itemObj, srcExplicit, dstExplicit, dstTS)
+			itemObj.SetExplicitVR(dstExplicit)
+			itemObj.SetTransferSyntax(dstTS)
+			t.WriteSeq(0xFFFE, 0xE000, itemObj)
+			obj.SetTag(idx, t)
+		}
+	}
 }
 
 // recompressJPEGToJXL losslessly transcodes the encapsulated baseline-JPEG
@@ -784,16 +976,30 @@ func recompressJPEGToJXL(obj media.DICOMObject, i *int, frames uint32) error {
 
 // deplanarizeRGBFrames converts RGB pixel data from planar format (all R
 // values followed by all G followed by all B, per frame) to interleaved RGB
-// in dst. src and dst may overlap or be the same slice. frameSize is the byte
-// count of one frame (rows * cols * 3).
-func deplanarizeRGBFrames(dst, src []byte, frameSize, frames uint32) {
+// in dst. frameSize is the byte count of one frame (rows * cols * 3 * bps).
+func deplanarizeRGBFrames(dst, src []byte, frameSize, frames uint32, bytesPerSample uint16) {
+	bps := uint32(bytesPerSample)
+	if bps == 0 {
+		bps = 1
+	}
+	needed := int(frameSize * frames)
+	if len(src) < needed {
+		padded := make([]byte, needed)
+		copy(padded, src)
+		src = padded
+	}
+	planeBytes := frameSize / 3
+	pixels := planeBytes / bps
 	for f := uint32(0); f < frames; f++ {
 		off := frameSize * f
-		pixels := frameSize / 3
 		for j := uint32(0); j < pixels; j++ {
-			dst[3*j+off] = src[j+off]
-			dst[3*j+1+off] = src[j+pixels+off]
-			dst[3*j+2+off] = src[j+2*pixels+off]
+			dstOff := off + 3*j*bps
+			srcBase := off + j*bps
+			for b := uint32(0); b < bps; b++ {
+				dst[dstOff+b] = src[srcBase+b]
+				dst[dstOff+bps+b] = src[srcBase+planeBytes+b]
+				dst[dstOff+2*bps+b] = src[srcBase+2*planeBytes+b]
+			}
 		}
 	}
 }

@@ -115,7 +115,7 @@ func (tag *DICOMTag) WriteSeq(group uint16, element uint16, seq DICOMObject) {
 	}
 	for i := 0; i < seq.TagCount(); i++ {
 		temptag := seq.GetTagAt(i)
-		buf.WriteTag(temptag, seq.IsExplicitVR())
+		buf.writeTag(temptag, seq.IsExplicitVR(), seq.GetTransferSyntax())
 	}
 	tag.Length = uint32(buf.GetSize())
 	if tag.Length%2 == 1 {
@@ -132,11 +132,12 @@ func (tag *DICOMTag) WriteSeq(group uint16, element uint16, seq DICOMObject) {
 func (tag *DICOMTag) ReadSeq(ExplicitVR bool) DICOMObject {
 	seq := NewEmptyDCMObj()
 	seq.SetExplicitVR(ExplicitVR)
+	seq.SetBigEndian(tag.BigEndian)
 	// Wrap tag.Data directly instead of copying it into a fresh stream.
 	// len(tag.Data) == tag.Length for all tags produced by ReadTag.
 	// The backing array stays alive as long as any sub-tag holds a Data
 	// sub-slice, which keeps the whole chain alive transitively.
-	buf := &DICOMBuffer{data: tag.Data, size: len(tag.Data)}
+	buf := &DICOMBuffer{data: tag.Data, size: len(tag.Data), bigEndian: tag.BigEndian}
 
 	for buf.position < buf.size {
 		temptag, err := buf.ReadTag(ExplicitVR)

@@ -150,11 +150,29 @@ func (buf *DICOMBuffer) WriteString(value string) {
 
 func normalizeExplicitVR(tag *DICOMTag, ts *transfersyntax.TransferSyntax) string {
 	vr := tag.VR
-	if vr == "OB or OW" {
-		if ts != nil && ts.UID != transfersyntax.ImplicitVRLittleEndian.UID && ts.UID != transfersyntax.ExplicitVRLittleEndian.UID && ts.UID != transfersyntax.DeflatedExplicitVRLittleEndian.UID {
+	switch vr {
+	case "OB or OW", "OB/OW":
+		if ts != nil && ts.UID != transfersyntax.ImplicitVRLittleEndian.UID &&
+			ts.UID != transfersyntax.ExplicitVRLittleEndian.UID &&
+			ts.UID != transfersyntax.DeflatedExplicitVRLittleEndian.UID {
+			return "OB"
+		}
+		if tag.Length == 0xFFFFFFFF {
 			return "OB"
 		}
 		return "OW"
+	case "US/SS":
+		return "US"
+	case "US/OW", "US/SS/OW":
+		if len(tag.Data) > 2 || tag.Length > 2 {
+			return "OW"
+		}
+		return "US"
+	case "":
+		return "UN"
+	}
+	if len(vr) != 2 {
+		return "UN"
 	}
 	return vr
 }
@@ -280,10 +298,15 @@ func (buf *DICOMBuffer) writeTagHeader(tag *DICOMTag, explicitVR bool, ts *trans
 	buf.WriteUint16(tag.Group)
 	buf.WriteUint16(tag.Element)
 	if (tag.Group != 0x0000) && (tag.Group != 0xfffe) && (explicitVR) {
+		// Short explicit VRs carry a 16-bit value length; promote values > 65535
+		// bytes to UN (32-bit length) per DICOM PS3.5 §6.2.2 so length never overflows.
+		if !isLongExplicitVR(writeVR) && writeLen > 0xFFFF {
+			writeVR = "UN"
+		}
 		var vrBuf [2]byte
 		switch len(writeVR) {
 		case 0:
-			vrBuf[0], vrBuf[1] = ' ', ' '
+			vrBuf[0], vrBuf[1] = 'U', 'N'
 		case 1:
 			vrBuf[0] = writeVR[0]
 			vrBuf[1] = ' '
